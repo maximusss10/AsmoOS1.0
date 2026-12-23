@@ -28,8 +28,12 @@ jobs:
           mkdir -p gsi out
           fail() {
             echo "::error::$1"
-            zip -qr out/asmo_ui_pack.zip bootanimation.zip $([ -d ui ] && echo ui)
-            echo "Fallback asmo_ui_pack.zip saved. It is NOT flashable."
+            local files=()
+            [ -f bootanimation.zip ] && files+=(bootanimation.zip)
+            [ -d ui ] && files+=(ui)
+            if [ ${#files[@]} -gt 0 ] && zip -qr out/asmo_ui_pack.zip "${files[@]}"; then
+              echo "::warning::Fallback asmo_ui_pack.zip saved. It is NOT flashable."
+            fi
             exit 1
           }
 
@@ -57,24 +61,35 @@ jobs:
           [ "$(xxd -p -s 1024 -l 4 $IMG)" != e2e1f5e0 ] || fail "system.img is EROFS, cannot edit it"
           [ "$(xxd -p -s 1080 -l 2 $IMG)" = 53ef ] || fail "system.img is not ext4"
 
-          # default wallpaper -> static overlay
+          # default wallpaper -> overlay; without SDK tools it stays a plain asset
+          build_wp() {
+            local sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+            [ -n "$sdk" ] || return 1
+            local bt=$(ls -d "$sdk"/build-tools/* 2>/dev/null | sort -V | tail -n1)
+            local jar=$(ls "$sdk"/platforms/*/android.jar 2>/dev/null | sort -V | tail -n1)
+            [ -x "$bt/aapt2" ] && [ -x "$bt/zipalign" ] && [ -x "$bt/apksigner" ] && [ -f "$jar" ] || return 1
+            mkdir -p wp/res/drawable-nodpi &&
+            cp "$WP" "wp/res/drawable-nodpi/default_wallpaper.${WP##*.}" &&
+            printf '%s\n' \
+              '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="os.asmo.overlay.wallpaper">' \
+              '  <application android:hasCode="false"/>' \
+              '  <overlay android:targetPackage="android"/>' \
+              '</manifest>' > wp/AndroidManifest.xml &&
+            "$bt/aapt2" compile --dir wp/res -o wp/res.zip &&
+            "$bt/aapt2" link -I "$jar" --manifest wp/AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 36 -o wp/unsigned.apk wp/res.zip &&
+            "$bt/zipalign" -f 4 wp/unsigned.apk wp/aligned.apk &&
+            keytool -genkeypair -keystore wp/k.jks -storepass asmoos123 -keypass asmoos123 -alias a -keyalg RSA -validity 9999 -dname CN=AsmoOS &&
+            "$bt/apksigner" sign --ks wp/k.jks --ks-pass pass:asmoos123 --out wp/AsmoWallpaper.apk wp/aligned.apk
+          }
           WP=$(ls ui/wallpaper.png ui/wallpaper.jpg 2>/dev/null | head -n1 || true)
+          WP_APK=""
           if [ -n "$WP" ]; then
-            BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -n1)
-            JAR=$(ls $ANDROID_HOME/platforms/*/android.jar | sort -V | tail -n1)
-            mkdir -p wp/res/drawable-nodpi
-            cp "$WP" wp/res/drawable-nodpi/default_wallpaper.${WP##*.}
-            cat > wp/AndroidManifest.xml <<'XML'
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="os.asmo.overlay.wallpaper">
-            <application android:hasCode="false"/>
-            <overlay android:targetPackage="android"/>
-          </manifest>
-          XML
-            $BT/aapt2 compile --dir wp/res -o wp/res.zip
-            $BT/aapt2 link -I $JAR --manifest wp/AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 36 -o wp/unsigned.apk wp/res.zip
-            $BT/zipalign -f 4 wp/unsigned.apk wp/aligned.apk
-            keytool -genkeypair -keystore wp/k.jks -storepass asmoos123 -keypass asmoos123 -alias a -keyalg RSA -validity 9999 -dname CN=AsmoOS
-            $BT/apksigner sign --ks wp/k.jks --ks-pass pass:asmoos123 --out wp/AsmoWallpaper.apk wp/aligned.apk
+            if build_wp; then
+              WP_APK=wp/AsmoWallpaper.apk
+            else
+              echo "::warning::Wallpaper overlay was not built. The image is in the artifact only."
+              cp "$WP" out/
+            fi
           fi
 
           fsck() { local rc=0; e2fsck -fy "$@" $IMG || rc=$?; [ $rc -le 1 ] || fail "e2fsck error $rc"; }
@@ -97,7 +112,8 @@ jobs:
             local d="$M$2"
             while [ "$d" != "$M/system" ]; do
               sudo chmod a+rX "$d"
-              sudo setfattr -n security.selinux -v u:object_r:system_file:s0 "$d"
+              sudo setfattr -n security.selinux -v u:object_r:system_file:s0 "$d" ||
+                echo "::warning::no SELinux label on ${d#$M}, Android may refuse to read it"
               d=$(dirname "$d")
             done
             echo "added $2"
@@ -107,12 +123,25 @@ jobs:
           [ -f ui/bootanimation.zip ] && ANIM=ui/bootanimation.zip
           put $ANIM /system/media/bootanimation.zip
           put $ANIM /system/product/media/bootanimation.zip
-          if [ -n "$WP" ]; then
-            put wp/AsmoWallpaper.apk /system/product/overlay/AsmoWallpaper.apk
+          if [ -n "$WP_APK" ]; then
+            put "$WP_APK" /system/product/overlay/AsmoWallpaper.apk
             C=/system/product/overlay/config/config.xml
-            sudo test ! -e $M$C || fail "overlay config.xml already exists, add AsmoOS overlay by hand"
-            echo '<config><overlay package="os.asmo.overlay.wallpaper" enabled="true" mutable="false"/></config>' > config.xml
-            put config.xml $C
+            ENTRY='<overlay package="os.asmo.overlay.wallpaper" enabled="true" mutable="false"/>'
+            if ! sudo test -e "$M$C"; then
+              echo "<config>$ENTRY</config>" > config.xml
+              put config.xml $C
+            else
+              sudo cat "$M$C" > config.xml
+              if grep -q 'os.asmo.overlay.wallpaper' config.xml; then
+                echo "overlay already listed in config.xml"
+              elif grep -q '</config>' config.xml; then
+                sed -i "s|</config>|$ENTRY</config>|" config.xml
+                sudo cp config.xml "$M$C"
+              else
+                echo "::warning::unknown config.xml format, wallpaper overlay is not enabled"
+                echo "<config>$ENTRY</config>" > out/asmo_overlay_config.xml
+              fi
+            fi
           fi
 
           shopt -s nullglob
@@ -120,8 +149,12 @@ jobs:
           for f in ui/apps/*.apk; do n=$(basename "$f" .apk); put "$f" "/system/product/app/$n/$n.apk"; done
           for f in ui/sounds/{alarms,notifications,ringtones}/*.{ogg,mp3}; do put "$f" "/system/product/media/audio/${f#ui/sounds/}"; done
 
-          P=$M/system/build.prop
-          sudo cat $P > prop.tmp
+          P=""
+          for c in "$M/system/build.prop" "$M/build.prop"; do
+            if sudo test -f "$c"; then P=$c; break; fi
+          done
+          [ -n "$P" ] || fail "build.prop not found in system.img"
+          sudo cat "$P" > prop.tmp
           { echo 'ro.build.display.id=AsmoOS 0.1'; [ -f ui/build.prop ] && cat ui/build.prop; echo; } | tr -d '\r' > add.tmp
           while IFS= read -r line; do
             case "$line" in ''|'#'*) continue ;; esac
@@ -132,7 +165,7 @@ jobs:
             echo "$line" >> prop.new
             mv prop.new prop.tmp
           done < add.tmp
-          sudo cp prop.tmp $P   # keeps owner, mode and SELinux label
+          sudo cp prop.tmp "$P"   # keeps owner, mode and SELinux label
 
           sudo umount $M
           fsck
