@@ -1,0 +1,52 @@
+name: Build AsmoOS GSI
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y e2fsprogs attr android-sdk-libsparse-utils
+          gh release download "$TAG" -D gsi
+          for z in gsi/*.zip; do
+            if [ -f "$z" ]; then unzip -o -j "$z" -d gsi && rm "$z"; fi
+          done
+          [ -f gsi/system.img ] || { echo "system.img not found in the release"; exit 1; }
+          IMG=asmo_system.img
+          if [ "$(head -c4 gsi/system.img | xxd -p)" = 3aff26ed ]; then
+            simg2img gsi/system.img $IMG && rm gsi/system.img
+          else
+            mv gsi/system.img $IMG
+          fi
+          [ "$(xxd -p -s 1080 -l 2 $IMG)" = 53ef ] || { echo "system.img is not ext4"; exit 1; }
+          fsck() { local rc=0; e2fsck -fy "$@" $IMG || rc=$?; [ $rc -le 1 ]; }
+          truncate -s +300M $IMG
+          fsck
+          resize2fs $IMG
+          fsck -E unshare_blocks
+          M=/mnt/asmo
+          sudo mkdir -p $M && sudo mount -o loop $IMG $M
+          sudo install -d $M/system/media
+          sudo install -m 644 bootanimation.zip $M/system/media/bootanimation.zip
+          sudo setfattr -n security.selinux -v u:object_r:system_file:s0 $M/system/media $M/system/media/bootanimation.zip
+          P=$M/system/build.prop
+          sed '/^ro\.build\.display\.id=/d' $P > prop.tmp
+          echo 'ro.build.display.id=AsmoOS 0.1' >> prop.tmp
+          sudo cp prop.tmp $P   # keeps owner, mode and SELinux label
+          sudo umount $M
+          fsck
+          mkdir out && mv $IMG out/
+          cp gsi/vbmeta.img out/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AsmoOS-GSI
+          path: out/
