@@ -2,6 +2,11 @@ name: Build AsmoOS GSI
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        default: gsi
 permissions:
   contents: read
 jobs:
@@ -12,7 +17,7 @@ jobs:
       - name: Build
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
           set -euo pipefail
           sudo apt-get update && sudo apt-get install -y e2fsprogs attr android-sdk-libsparse-utils
@@ -39,7 +44,7 @@ jobs:
           sudo install -m 644 bootanimation.zip $M/system/media/bootanimation.zip
           sudo setfattr -n security.selinux -v u:object_r:system_file:s0 $M/system/media $M/system/media/bootanimation.zip
           P=$M/system/build.prop
-          sed '/^ro\.build\.display\.id=/d' $P > prop.tmp
+          sudo sed '/^ro\.build\.display\.id=/d' $P > prop.tmp
           echo 'ro.build.display.id=AsmoOS 0.1' >> prop.tmp
           sudo cp prop.tmp $P   # keeps owner, mode and SELinux label
           sudo umount $M
